@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
+<title>Expenses</title>
+<meta name="theme-color" content="#000000" />
+<meta name="apple-mobile-web-app-capable" content="yes" />
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+<meta name="apple-mobile-web-app-title" content="Expenses" />
+<meta name="mobile-web-app-capable" content="yes" />
+<link rel="apple-touch-icon" href="icon-192.png" />
+<link rel="icon" href="icon-192.png" />
+<link rel="manifest" href="manifest.json" />
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js" crossorigin></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.5/babel.min.js" crossorigin></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" crossorigin></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js" crossorigin></script>
+
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Sora:wght@500;600;700;800&family=IBM+Plex+Mono:wght@500;600;700&display=swap');
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; padding: 0; overscroll-behavior-y: contain; background:#000; }
+  body { font-family: 'Sora', ui-sans-serif, system-ui, sans-serif; color:#F2F2F2; }
+  .mono { font-family: 'IBM Plex Mono', ui-monospace, monospace; }
+  .press:active { transform: scale(0.97); }
+  ::-webkit-scrollbar { height: 6px; }
+  ::-webkit-scrollbar-thumb { background: #2A2A2A; border-radius: 4px; }
+  #root { min-height: 100vh; }
+  input, textarea, select, button { font-family: inherit; }
+  input::placeholder, textarea::placeholder { color: #5C5C5C; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useCallback, useRef } = React;
+
+const EXPENSE_CATS = [
+  { name: "Food & Dining", icon: "🍽️" }, { name: "Groceries", icon: "🛒" }, { name: "Transport", icon: "🚕" },
+  { name: "Shopping", icon: "🛍️" }, { name: "Bills & Utilities", icon: "💡" }, { name: "Entertainment", icon: "🎬" },
+  { name: "Health", icon: "⚕️" }, { name: "Travel", icon: "✈️" }, { name: "Other", icon: "🔖" },
+];
+const INCOME_CATS = [
+  { name: "Salary", icon: "💼" }, { name: "Freelance", icon: "🧑‍💻" }, { name: "Business", icon: "🏪" },
+  { name: "Investment", icon: "📈" }, { name: "Gift", icon: "🎁" }, { name: "Other Income", icon: "➕" },
+];
+
+const T = {
+  bg: "#000000", card: "#0D0D0D", card2: "#161616", border: "#212121", border2: "#2A2A2A",
+  text: "#F2F2F2", muted: "#8F8F8F", dim: "#5C5C5C",
+  accent: "#34E7B4", accentDim: "rgba(52,231,180,0.14)",
+  warn: "#F4A896", warnDim: "rgba(244,168,150,0.14)",
+};
+
+const TX_KEY = "expense-tracker-transactions";
+const PLACES_KEY = "expense-tracker-places";
+const SETTINGS_KEY = "expense-tracker-settings";
+const LOCK_KEY = "expense-tracker-lock";
+const DEFAULT_SETTINGS = { currency: "₹" };
+
+async function sha256Hex(str) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+function randomSalt() {
+  const arr = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(arr).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function hashPin(pin, salt) { return sha256Hex(pin + ":" + salt); }
+
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 7); }
+function fmt(n, c) { return `${c}${Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`; }
+function mapsUrl(lat, lng) { return `https://www.google.com/maps/search/?api=1&query=${lat},${lng}`; }
+function catList(type) { return type === "income" ? INCOME_CATS : EXPENSE_CATS; }
+function catIcon(type, name) { return (catList(type).find((c) => c.name === name) || {}).icon || "🔖"; }
+function distMeters(lat1, lng1, lat2, lng2) {
+  const R = 6371000, toRad = (d) => (d * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1), dLng = toRad(lng2 - lng1);
+  const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+function dayKey(d) { const x = new Date(d); return x.toISOString().slice(0, 10); }
+
+function loadJSON(key, fallback) { try { const r = localStorage.getItem(key); return r ? JSON.parse(r) : fallback; } catch (e) { return fallback; } }
+function saveJSON(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); return true; } catch (e) { return false; } }
+
+function capturePreciseLocation(onProgress) {
+  return new Promise((resolve) => {
+    if (!("geolocation" in navigator)) { resolve({ status: "unsupported" }); return; }
+    let best = null, settled = false;
+    const finish = (status) => {
+      if (settled) return; settled = true;
+      try { navigator.geolocation.clearWatch(watchId); } catch (e) {}
+      resolve(best ? { status: "ok", ...best } : { status });
+    };
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const { latitude, longitude, accuracy } = pos.coords;
+        if (!best || accuracy < best.accuracy) { best = { lat: latitude, lng: longitude, accuracy }; onProgress && onProgress(best); }
+        if (accuracy <= 15) finish("ok");
+      },
+      () => finish("denied"),
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 }
+    );
+    setTimeout(() => finish(best ? "ok" : "timeout"), 8000);
+  });
+}
+async function reverseGeocode(lat, lon) {
+  try {
+    const res = await fetch(`https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}&zoom=18&addressdetails=1`);
+    if (!res.ok) throw new Error("bad");
+    const j = await res.json();
+    const a = j.address || {};
+    const place = a.amenity || a.shop || a.building || a.road || a.neighbourhood || "";
+    const city = a.city || a.town || a.village || a.county || "";
+    const parts = [place, city].filter(Boolean);
+    return parts.length ? parts.join(", ") : j.display_name || null;
+  } catch (e) { return null; }
+}
+
+function exportExcel(transactions) {
+  if (transactions.length === 0) { alert("No transactions yet."); return; }
+  const rows = transactions.slice().sort((a, b) => new Date(b.date) - new Date(a.date)).map((t) => ({
+    Date: new Date(t.date).toLocaleString(), Type: t.type, Merchant: t.merchant, Category: t.category,
+    Amount: t.amount, Location: t.address || (t.lat ? `${t.lat.toFixed(5)}, ${t.lng.toFixed(5)}` : ""),
+    Recurring: t.recurring ? "Yes" : "No", Notes: t.note || "",
+  }));
+  const wb = XLSX.utils.book_new();
+  const ws = XLSX.utils.json_to_sheet(rows);
+  ws["!cols"] = [{ wch: 18 }, { wch: 9 }, { wch: 22 }, { wch: 16 }, { wch: 10 }, { wch: 30 }, { wch: 9 }, { wch: 24 }];
+  XLSX.utils.book_append_sheet(wb, ws, "Transactions");
+  const byCat = {};
+  transactions.filter((t) => t.type === "expense").forEach((t) => { byCat[t.category] = (byCat[t.category] || 0) + Number(t.amount || 0); });
+  const ws2 = XLSX.utils.json_to_sheet(Object.entries(byCat).sort((a,b)=>b[1]-a[1]).map(([c,a])=>({Category:c, Total:a.toFixed(2)})));
+  XLSX.utils.book_append_sheet(wb, ws2, "By Category");
+  XLSX.writeFile(wb, `expenses-${new Date().toISOString().slice(0,10)}.xlsx`);
+}
+function exportPDF(transactions, currency) {
+  if (transactions.length === 0) { alert("No transactions yet."); return; }
+  const { jsPDF } = window.jspdf;
+  const doc = new jsPDF();
+  const pageHeight = doc.internal.pageSize.getHeight();
+  let y = 20;
+  doc.setFont("helvetica","bold"); doc.setFontSize(18); doc.text("Expense Report", 14, y); y+=8;
+  doc.setFont("helvetica","normal"); doc.setFontSize(10); doc.setTextColor(110,107,130);
+  doc.text(`Generated ${new Date().toLocaleDateString()}`, 14, y); y+=10;
+  const income = transactions.filter(t=>t.type==="income").reduce((s,t)=>s+Number(t.amount||0),0);
+  const expense = transactions.filter(t=>t.type==="expense").reduce((s,t)=>s+Number(t.amount||0),0);
+  doc.setTextColor(20,20,20); doc.setFont("helvetica","bold"); doc.setFontSize(12);
+  doc.text(`Income: ${currency}${income.toFixed(2)}   Expenses: ${currency}${expense.toFixed(2)}   Net: ${currency}${(income-expense).toFixed(2)}`, 14, y); y+=10;
+  doc.setFontSize(13); doc.text("Transactions", 14, y); y+=7;
+  doc.setFont("helvetica","normal"); doc.setFontSize(9);
+  transactions.slice().sort((a,b)=>new Date(b.date)-new Date(a.date)).forEach((t) => {
+    if (y > pageHeight - 15) { doc.addPage(); y = 20; }
+    doc.text(new Date(t.date).toLocaleDateString(), 14, y);
+    doc.text(t.merchant || "—", 46, y);
+    doc.text(t.category, 105, y);
+    doc.text(`${t.type==="income"?"+":"-"}${currency}${Number(t.amount).toFixed(2)}`, 160, y);
+    y += 5;
+    if (t.address) { doc.setTextColor(120,120,120); doc.text(`  ${t.address}`, 14, y); doc.setTextColor(20,20,20); y += 5; }
+  });
+  doc.save(`expenses-${new Date().toISOString().slice(0,10)}.pdf`);
+}
+function exportBackup(transactions, places, settings) {
+  const blob = new Blob([JSON.stringify({ transactions, places, settings, exportedAt: new Date().toISOString() }, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a"); a.href = url; a.download = `expense-backup-${new Date().toISOString().slice(0,10)}.json`;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
+}
+
+function Keypad({ onDigit, onBackspace }) {
+  const keys = ["1","2","3","4","5","6","7","8","9","","0","⌫"];
+  return (
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, maxWidth: 260, margin: "0 auto" }}>
+      {keys.map((k, i) => {
+        if (k === "") return <div key={i} />;
+        const isBack = k === "⌫";
+        return (
+          <button key={i} className="press" onClick={() => (isBack ? onBackspace() : onDigit(k))}
+            style={{ height: 60, borderRadius: 16, border: `1px solid ${T.border2}`, background: T.card2, color: T.text, fontSize: isBack ? 18 : 22, fontWeight: 600, cursor: "pointer" }}>
+            {k}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function LockScreen({ mode, onSuccess, verify, onSetPin, onForgot }) {
+  // mode: "unlock" | "setup1" | "setup2"
+  const [digits, setDigits] = useState("");
+  const [firstPin, setFirstPin] = useState("");
+  const [error, setError] = useState("");
+  const [stage, setStage] = useState(mode === "unlock" ? "unlock" : "setup1");
+
+  const title = stage === "unlock" ? "Enter your PIN" : stage === "setup1" ? "Set a 6-digit PIN" : "Confirm your PIN";
+
+  const handleDigit = async (d) => {
+    if (digits.length >= 6) return;
+    const next = digits + d;
+    setDigits(next);
+    setError("");
+    if (next.length === 6) {
+      if (stage === "unlock") {
+        const ok = await verify(next);
+        if (ok) onSuccess();
+        else { setError("Incorrect PIN"); setTimeout(() => setDigits(""), 400); }
+      } else if (stage === "setup1") {
+        setFirstPin(next);
+        setTimeout(() => { setDigits(""); setStage("setup2"); }, 150);
+      } else if (stage === "setup2") {
+        if (next === firstPin) { onSetPin(next); }
+        else { setError("PINs didn't match — try again"); setTimeout(() => { setDigits(""); setFirstPin(""); setStage("setup1"); }, 500); }
+      }
+    }
+  };
+  const handleBack = () => setDigits((d) => d.slice(0, -1));
+
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, color: T.text, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center", padding: 24 }}>
+      <div style={{ fontSize: 32, marginBottom: 8 }}>🔒</div>
+      <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 20 }}>{title}</div>
+      <div style={{ display: "flex", gap: 12, marginBottom: 28 }}>
+        {Array.from({ length: 6 }).map((_, i) => (
+          <div key={i} style={{ width: 14, height: 14, borderRadius: "50%", background: i < digits.length ? T.accent : "transparent", border: `1px solid ${i < digits.length ? T.accent : T.border2}` }} />
+        ))}
+      </div>
+      {error && <div style={{ fontSize: 12.5, color: T.warn, marginBottom: 16 }}>{error}</div>}
+      <Keypad onDigit={handleDigit} onBackspace={handleBack} />
+      {stage === "unlock" && onForgot && (
+        <button onClick={onForgot} style={{ marginTop: 28, background: "none", border: "none", color: T.dim, fontSize: 12.5, cursor: "pointer", textDecoration: "underline" }}>Forgot PIN?</button>
+      )}
+    </div>
+  );
+}
+
+function ExpenseTracker() {
+  const [transactions, setTransactions] = useState(() => loadJSON(TX_KEY, []));
+  const [places, setPlaces] = useState(() => loadJSON(PLACES_KEY, []));
+  const [settings, setSettings] = useState(() => loadJSON(SETTINGS_KEY, DEFAULT_SETTINGS));
+  const [lock, setLock] = useState(() => loadJSON(LOCK_KEY, { enabled: false, pinHash: "", salt: "" }));
+  const [locked, setLocked] = useState(() => loadJSON(LOCK_KEY, { enabled: false }).enabled);
+  const [settingUpPin, setSettingUpPin] = useState(false);
+
+  useEffect(() => {
+    if (!lock.enabled) return;
+    const onVisibility = () => { if (document.visibilityState === "hidden") setLocked(true); };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [lock.enabled]);
+
+  const verifyPin = async (pin) => { const h = await hashPin(pin, lock.salt); return h === lock.pinHash; };
+  const finishSetPin = async (pin) => {
+    const salt = randomSalt();
+    const pinHash = await hashPin(pin, salt);
+    const next = { enabled: true, pinHash, salt };
+    setLock(next); saveJSON(LOCK_KEY, next);
+    setSettingUpPin(false); setLocked(false);
+  };
+  const disableLock = () => { const next = { enabled: false, pinHash: "", salt: "" }; setLock(next); saveJSON(LOCK_KEY, next); };
+  const forgotPin = () => {
+    if (confirm("Reset your PIN? This turns off App Lock — your transaction data stays exactly as it is.")) { disableLock(); setLocked(false); }
+  };
+
+  const [page, setPage] = useState("main");
+  const [error, setError] = useState(null);
+  const fileInputRef = useRef(null);
+
+  const [type, setType] = useState("expense");
+  const [amount, setAmount] = useState("");
+  const [merchant, setMerchant] = useState("");
+  const [category, setCategory] = useState(EXPENSE_CATS[0].name);
+  const [note, setNote] = useState("");
+  const [recurring, setRecurring] = useState(false);
+  const [locStatus, setLocStatus] = useState("idle");
+  const [locProgress, setLocProgress] = useState(null);
+  const [loc, setLoc] = useState(null);
+  const [matchedPlace, setMatchedPlace] = useState(null);
+  const [placeLabel, setPlaceLabel] = useState("");
+
+  const [query, setQuery] = useState("");
+  const [filterType, setFilterType] = useState("all");
+  const [filterCat, setFilterCat] = useState("all");
+
+  const persistTx = useCallback((next) => { const ok = saveJSON(TX_KEY, next); setError(ok ? null : "Couldn't save — storage may be blocked."); }, []);
+  const persistPlaces = useCallback((next) => saveJSON(PLACES_KEY, next), []);
+  const persistSettings = useCallback((next) => { setSettings(next); saveJSON(SETTINGS_KEY, next); }, []);
+
+  const runCapture = async () => {
+    setLoc(null); setLocProgress(null); setMatchedPlace(null); setPlaceLabel(""); setLocStatus("loading");
+    const result = await capturePreciseLocation((p) => setLocProgress(p));
+    if (result.status === "ok") {
+      const match = places.find((pl) => distMeters(pl.lat, pl.lng, result.lat, result.lng) <= 120);
+      if (match) { setMatchedPlace(match); setLoc(result); setLocStatus("ok"); }
+      else {
+        const address = await reverseGeocode(result.lat, result.lng);
+        setLoc({ ...result, address }); setLocStatus("ok");
+      }
+    } else setLocStatus(result.status);
+  };
+
+  const openAdd = (t) => {
+    setType(t); setAmount(""); setMerchant(""); setCategory(catList(t)[0].name); setNote(""); setRecurring(false);
+    setPage("add");
+    if (t === "expense") runCapture(); else setLocStatus("idle");
+  };
+
+  const save = () => {
+    if (!amount || isNaN(parseFloat(amount))) { alert("Enter a valid amount."); return; }
+    const tx = {
+      id: uid(), type, amount: parseFloat(amount), merchant: merchant.trim() || "Unnamed", category, note: note.trim(), recurring,
+      date: new Date().toISOString(),
+      lat: loc ? loc.lat : null, lng: loc ? loc.lng : null, accuracy: loc ? loc.accuracy : null,
+      address: matchedPlace ? matchedPlace.name : (loc ? loc.address : null),
+    };
+    const next = [tx, ...transactions];
+    setTransactions(next); persistTx(next);
+    if (loc && !matchedPlace && placeLabel.trim()) {
+      const nextPlaces = [...places, { id: uid(), name: placeLabel.trim(), lat: loc.lat, lng: loc.lng }];
+      setPlaces(nextPlaces); persistPlaces(nextPlaces);
+    }
+    setPage("main");
+  };
+
+  const remove = (id) => { const next = transactions.filter((t) => t.id !== id); setTransactions(next); persistTx(next); };
+  const removePlace = (id) => { const next = places.filter((p) => p.id !== id); setPlaces(next); persistPlaces(next); };
+
+  const totalIncome = useMemo(() => transactions.filter((t) => t.type === "income").reduce((s, t) => s + Number(t.amount || 0), 0), [transactions]);
+  const totalExpense = useMemo(() => transactions.filter((t) => t.type === "expense").reduce((s, t) => s + Number(t.amount || 0), 0), [transactions]);
+  const net = totalIncome - totalExpense;
+
+  const byCat = useMemo(() => {
+    const m = {};
+    transactions.filter((t) => t.type === "expense").forEach((t) => { m[t.category] = (m[t.category] || 0) + Number(t.amount || 0); });
+    return Object.entries(m).sort((a, b) => b[1] - a[1]);
+  }, [transactions]);
+  const maxCat = byCat.length ? byCat[0][1] : 1;
+
+  const recurringItems = useMemo(() => transactions.filter((t) => t.recurring), [transactions]);
+  const recurringMonthly = recurringItems.reduce((s, t) => s + (t.type === "expense" ? -t.amount : t.amount), 0);
+
+  const trendData = useMemo(() => {
+    const days = [];
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(); d.setDate(d.getDate() - i);
+      days.push({ key: dayKey(d), label: d.toLocaleDateString(undefined, { day: "numeric", month: "short" }), total: 0 });
+    }
+    const map = Object.fromEntries(days.map((d) => [d.key, d]));
+    transactions.filter((t) => t.type === "expense").forEach((t) => {
+      const k = dayKey(t.date);
+      if (map[k]) map[k].total += Number(t.amount || 0);
+    });
+    return days;
+  }, [transactions]);
+  const maxTrend = Math.max(1, ...trendData.map((d) => d.total));
+
+  const filtered = useMemo(() => {
+    return transactions.filter((t) => {
+      if (filterType !== "all" && t.type !== filterType) return false;
+      if (filterCat !== "all" && t.category !== filterCat) return false;
+      if (query.trim()) {
+        const q = query.trim().toLowerCase();
+        if (!t.merchant.toLowerCase().includes(q) && !t.category.toLowerCase().includes(q)) return false;
+      }
+      return true;
+    }).sort((a,b)=>new Date(b.date)-new Date(a.date));
+  }, [transactions, query, filterType, filterCat]);
+
+  const allCatsForFilter = useMemo(() => Array.from(new Set(transactions.map((t) => t.category))), [transactions]);
+
+  const handleRestore = (e) => {
+    const file = e.target.files[0]; if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      try {
+        const parsed = JSON.parse(ev.target.result);
+        if (parsed.transactions) { setTransactions(parsed.transactions); persistTx(parsed.transactions); }
+        if (parsed.places) { setPlaces(parsed.places); persistPlaces(parsed.places); }
+        if (parsed.settings) persistSettings({ ...DEFAULT_SETTINGS, ...parsed.settings });
+        alert("Backup restored.");
+      } catch (err) { alert("Couldn't read that file."); }
+    };
+    reader.readAsText(file); e.target.value = "";
+  };
+
+  if (locked && lock.enabled) {
+    return <LockScreen mode="unlock" verify={verifyPin} onSuccess={() => setLocked(false)} onForgot={forgotPin} />;
+  }
+  if (settingUpPin) {
+    return <LockScreen mode="setup1" onSetPin={finishSetPin} />;
+  }
+
+  return (
+    <div style={{ minHeight: "100vh", background: T.bg, color: T.text, padding: "26px 16px 70px" }}>
+      <div style={{ maxWidth: 480, margin: "0 auto" }}>
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 20 }}>
+          <div>
+            <div style={{ fontSize: 21, fontWeight: 800, letterSpacing: "-0.01em" }}>Expenses</div>
+          </div>
+          <div style={{ display: "flex", gap: 6, position: "relative" }}>
+            <button className="press" onClick={() => setPage(page === "settings" ? "main" : "settings")}
+              style={{ width: 38, height: 38, borderRadius: 12, background: T.card, border: `1px solid ${T.border}`, color: T.muted, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", fontSize: 16 }}>⚙️</button>
+          </div>
+        </div>
+
+        {page === "settings" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: 16, display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div>
+                <div style={{ fontSize: 13, fontWeight: 700 }}>🔒 App Lock</div>
+                <div style={{ fontSize: 11.5, color: T.dim, marginTop: 2 }}>{lock.enabled ? "6-digit PIN required to open" : "Require a PIN to open the app"}</div>
+              </div>
+              <button className="press" onClick={() => { if (lock.enabled) { if (confirm("Turn off App Lock?")) disableLock(); } else { setSettingUpPin(true); } }}
+                style={{ width: 46, height: 26, borderRadius: 999, border: "none", background: lock.enabled ? T.accent : T.border2, position: "relative", cursor: "pointer", flexShrink: 0 }}>
+                <span style={{ position: "absolute", top: 3, left: lock.enabled ? 23 : 3, width: 20, height: 20, borderRadius: "50%", background: "#000", transition: "left 150ms ease" }} />
+              </button>
+            </div>
+            <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: 16 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>Currency symbol</div>
+              <input value={settings.currency} onChange={(e) => persistSettings({ ...settings, currency: e.target.value.slice(0, 2) })}
+                style={{ width: 60, textAlign: "center", background: T.card2, border: `1px solid ${T.border2}`, borderRadius: 8, color: T.text, padding: "8px 6px", fontSize: 14 }} />
+            </div>
+            <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: 16 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>Known places</div>
+              {places.length === 0 ? <div style={{ fontSize: 12.5, color: T.dim }}>None saved yet — label a location when adding an expense.</div> : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {places.map((p) => (
+                    <div key={p.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13 }}>
+                      <span>📍 {p.name}</span>
+                      <button onClick={() => removePlace(p.id)} style={{ background: "none", border: "none", color: T.dim, cursor: "pointer", fontSize: 15 }}>×</button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+            <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: 16, display: "flex", flexDirection:"column", gap: 8 }}>
+              <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 2 }}>Export & backup</div>
+              <div style={{ display:"flex", gap:8 }}>
+                <button className="press" onClick={() => exportExcel(transactions)} style={{ flex: 1, padding: "10px", borderRadius: 10, border: `1px solid ${T.border2}`, background: T.card2, color: T.text, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>📊 Excel</button>
+                <button className="press" onClick={() => exportPDF(transactions, settings.currency)} style={{ flex: 1, padding: "10px", borderRadius: 10, border: `1px solid ${T.border2}`, background: T.card2, color: T.text, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>📄 PDF</button>
+              </div>
+              <div style={{ display:"flex", gap:8 }}>
+                <button className="press" onClick={() => exportBackup(transactions, places, settings)} style={{ flex: 1, padding: "10px", borderRadius: 10, border: `1px solid ${T.border2}`, background: T.card2, color: T.text, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>💾 Backup</button>
+                <button className="press" onClick={() => fileInputRef.current && fileInputRef.current.click()} style={{ flex: 1, padding: "10px", borderRadius: 10, border: `1px solid ${T.border2}`, background: T.card2, color: T.text, fontSize: 12, fontWeight: 700, cursor: "pointer" }}>📥 Restore</button>
+                <input ref={fileInputRef} type="file" accept="application/json" onChange={handleRestore} style={{ display: "none" }} />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {page === "add" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div style={{ fontSize: 16, fontWeight: 700 }}>New {type === "income" ? "income" : "transaction"}</div>
+              <button className="press" onClick={() => setPage("main")} style={{ background: "none", border: "none", color: T.dim, cursor: "pointer", fontSize: 20 }}>×</button>
+            </div>
+
+            <div style={{ display: "flex", gap: 8 }}>
+              {["expense", "income"].map((t) => (
+                <button key={t} className="press" onClick={() => { setType(t); setCategory(catList(t)[0].name); if (t === "expense" && locStatus === "idle") runCapture(); }}
+                  style={{ flex: 1, padding: "9px", borderRadius: 10, border: type === t ? `1px solid ${T.accent}` : `1px solid ${T.border2}`, background: type === t ? T.accentDim : T.card2, color: type === t ? T.accent : T.muted, fontSize: 13, fontWeight: 700, cursor: "pointer", textTransform: "capitalize" }}>{t}</button>
+              ))}
+            </div>
+
+            {type === "expense" && (
+              <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: 14 }}>
+                <div style={{ fontSize: 11.5, fontWeight: 700, color: T.dim, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 8 }}>🧭 Pinpoint location</div>
+                {locStatus === "loading" && (
+                  <div>
+                    <div style={{ fontSize: 13.5, color: T.muted, marginBottom: 4 }}>Refining GPS fix…</div>
+                    <div className="mono" style={{ fontSize: 12, color: T.accent }}>{locProgress ? `±${Math.round(locProgress.accuracy)}m so far` : "acquiring signal…"}</div>
+                  </div>
+                )}
+                {locStatus === "ok" && matchedPlace && <div style={{ fontSize: 13.5, color: T.accent, fontWeight: 700 }}>📍 Recognized: {matchedPlace.name}</div>}
+                {locStatus === "ok" && loc && !matchedPlace && (
+                  <div>
+                    <div style={{ fontSize: 13.5, color: T.text, marginBottom: 3 }}>{loc.address || "Location captured"}</div>
+                    <div className="mono" style={{ fontSize: 11.5, color: T.accent, marginBottom: 8 }}>{loc.lat.toFixed(6)}, {loc.lng.toFixed(6)} · ±{Math.round(loc.accuracy)}m</div>
+                    <input value={placeLabel} onChange={(e) => setPlaceLabel(e.target.value)} placeholder="Label this place for next time (optional)"
+                      style={{ width: "100%", background: T.card2, border: `1px solid ${T.border2}`, borderRadius: 8, color: T.text, padding: "8px 10px", fontSize: 12.5 }} />
+                  </div>
+                )}
+                {(locStatus === "denied" || locStatus === "timeout" || locStatus === "unsupported") && (
+                  <div>
+                    <div style={{ fontSize: 13, color: T.warn, marginBottom: 8 }}>
+                      {locStatus === "denied" ? "Location permission denied." : locStatus === "timeout" ? "Couldn't get a precise fix in time." : "Location isn't available here."}
+                    </div>
+                    {locStatus !== "unsupported" && <button className="press" onClick={runCapture} style={{ fontSize: 12, color: T.muted, background: "none", border: `1px solid ${T.border2}`, borderRadius: 8, padding: "6px 12px", cursor: "pointer" }}>Try again</button>}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div>
+              <div style={{ fontSize: 11.5, color: T.dim, marginBottom: 6, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>Amount</div>
+              <input type="number" inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" className="mono"
+                style={{ width: "100%", background: T.card2, border: `1px solid ${T.border2}`, borderRadius: 12, color: T.text, padding: "14px", fontSize: 22, fontWeight: 700 }} />
+            </div>
+
+            <div>
+              <div style={{ fontSize: 11.5, color: T.dim, marginBottom: 6, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>{type === "income" ? "Source" : "Merchant"}</div>
+              <input value={merchant} onChange={(e) => setMerchant(e.target.value)} placeholder={type === "income" ? "e.g. Acme Corp Payroll" : "e.g. SQ *CORNER CAFE"}
+                style={{ width: "100%", background: T.card2, border: `1px solid ${T.border2}`, borderRadius: 12, color: T.text, padding: "11px 14px", fontSize: 14 }} />
+            </div>
+
+            <div>
+              <div style={{ fontSize: 11.5, color: T.dim, marginBottom: 6, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>Category</div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                {catList(type).map((c) => {
+                  const active = category === c.name;
+                  return (
+                    <button key={c.name} className="press" onClick={() => setCategory(c.name)}
+                      style={{ display: "flex", alignItems: "center", gap: 6, padding: "8px 12px", borderRadius: 10, border: active ? `1px solid ${T.accent}` : `1px solid ${T.border2}`, background: active ? T.accentDim : T.card2, color: active ? T.accent : T.muted, fontSize: 12.5, fontWeight: 600, cursor: "pointer" }}>
+                      <span>{c.icon}</span>{c.name}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <button className="press" onClick={() => setRecurring((r) => !r)}
+              style={{ display: "flex", alignItems: "center", gap: 8, padding: "10px 14px", borderRadius: 12, border: recurring ? `1px solid ${T.accent}` : `1px solid ${T.border2}`, background: recurring ? T.accentDim : T.card2, color: recurring ? T.accent : T.muted, fontSize: 13, fontWeight: 600, cursor: "pointer", alignSelf: "flex-start" }}>
+              🔁 {recurring ? "Marked as recurring" : "Mark as recurring"}
+            </button>
+
+            <div>
+              <div style={{ fontSize: 11.5, color: T.dim, marginBottom: 6, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em" }}>Notes</div>
+              <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2} placeholder="Optional"
+                style={{ width: "100%", resize: "none", background: T.card2, border: `1px solid ${T.border2}`, borderRadius: 12, color: T.text, padding: "11px 14px", fontSize: 13 }} />
+            </div>
+
+            <button className="press" onClick={save} style={{ padding: 15, borderRadius: 14, border: "none", background: T.accent, color: "#04140F", fontWeight: 800, fontSize: 15, cursor: "pointer" }}>
+              Save {type === "income" ? "income" : "transaction"}
+            </button>
+          </div>
+        )}
+
+        {page === "main" && (
+          <React.Fragment>
+            <div style={{ background: `linear-gradient(135deg, ${T.card} 0%, ${T.card2} 100%)`, border: `1px solid ${T.border}`, borderRadius: 20, padding: "20px 20px", marginBottom: 12 }}>
+              <div style={{ fontSize: 11.5, color: T.dim, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 8 }}>Net</div>
+              <div className="mono" style={{ fontSize: 32, fontWeight: 700, color: net >= 0 ? T.accent : T.warn, letterSpacing: "-0.01em", marginBottom: 12 }}>{net >= 0 ? "+" : "−"}{fmt(Math.abs(net), settings.currency)}</div>
+              <div style={{ display: "flex", gap: 18 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}><span style={{color:T.accent}}>📈</span><span className="mono" style={{ fontSize: 12.5 }}>{fmt(totalIncome, settings.currency)}</span></div>
+                <div style={{ display: "flex", alignItems: "center", gap: 5 }}><span style={{color:T.warn}}>📉</span><span className="mono" style={{ fontSize: 12.5 }}>{fmt(totalExpense, settings.currency)}</span></div>
+              </div>
+            </div>
+
+            <div style={{ display: "flex", gap: 8, marginBottom: 20 }}>
+              <button className="press" onClick={() => openAdd("expense")} style={{ flex: 1, padding: 13, borderRadius: 14, border: "none", background: T.accent, color: "#04140F", fontWeight: 800, fontSize: 14, cursor: "pointer" }}>+ Expense</button>
+              <button className="press" onClick={() => openAdd("income")} style={{ flex: 1, padding: 13, borderRadius: 14, border: `1px solid ${T.border2}`, background: T.card2, color: T.text, fontWeight: 800, fontSize: 14, cursor: "pointer" }}>+ Income</button>
+            </div>
+
+            <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: "16px 14px 12px", marginBottom: 20 }}>
+              <div style={{ fontSize: 11.5, color: T.dim, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 10 }}>14-day spending trend</div>
+              <div style={{ display: "flex", alignItems: "flex-end", gap: 4, height: 90 }}>
+                {trendData.map((d) => (
+                  <div key={d.key} title={`${d.label}: ${fmt(d.total, settings.currency)}`} style={{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 4, height: "100%", justifyContent: "flex-end" }}>
+                    <div style={{ width: "100%", maxWidth: 14, height: `${Math.max(3, (d.total / maxTrend) * 78)}px`, background: d.total > 0 ? T.accent : T.border2, borderRadius: 3 }} />
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: "flex", justifyContent: "space-between", marginTop: 6 }}>
+                <span style={{ fontSize: 9.5, color: T.dim }}>{trendData[0].label}</span>
+                <span style={{ fontSize: 9.5, color: T.dim }}>{trendData[trendData.length-1].label}</span>
+              </div>
+            </div>
+
+            {recurringItems.length > 0 && (
+              <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: 16, marginBottom: 20 }}>
+                <div style={{ fontSize: 11.5, color: T.dim, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 10 }}>🔁 Recurring · net {fmt(recurringMonthly, settings.currency)}/mo</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                  {recurringItems.map((t) => (
+                    <div key={t.id} style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5 }}>
+                      <span>{catIcon(t.type, t.category)} {t.merchant}</span>
+                      <span className="mono" style={{ color: t.type === "income" ? T.accent : T.warn }}>{t.type === "income" ? "+" : "−"}{fmt(t.amount, settings.currency)}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {byCat.length > 0 && (
+              <div style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 16, padding: 16, marginBottom: 20 }}>
+                <div style={{ fontSize: 11.5, color: T.dim, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 12 }}>By category</div>
+                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  {byCat.map(([cat, amt]) => (
+                    <div key={cat} style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <div style={{ fontSize: 15, width: 20 }}>{catIcon("expense", cat)}</div>
+                      <div style={{ width: 92, fontSize: 12, color: T.muted, flexShrink: 0 }}>{cat}</div>
+                      <div style={{ flex: 1, height: 6, borderRadius: 999, background: T.card2, overflow: "hidden" }}>
+                        <div style={{ width: `${(amt / maxCat) * 100}%`, height: "100%", background: T.accent, borderRadius: 999 }} />
+                      </div>
+                      <div className="mono" style={{ width: 64, fontSize: 12, color: T.text, textAlign: "right" }}>{fmt(amt, settings.currency)}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+              <div style={{ flex: 1, display: "flex", alignItems: "center", gap: 8, background: T.card, border: `1px solid ${T.border}`, borderRadius: 12, padding: "9px 12px" }}>
+                <span style={{fontSize:13}}>🔍</span>
+                <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search merchant or category"
+                  style={{ flex: 1, background: "none", border: "none", outline: "none", color: T.text, fontSize: 13 }} />
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 6, overflowX: "auto", marginBottom: 16, paddingBottom: 2 }}>
+              {["all", "expense", "income"].map((f) => (
+                <button key={f} className="press" onClick={() => setFilterType(f)}
+                  style={{ flexShrink: 0, padding: "6px 12px", borderRadius: 999, border: filterType === f ? `1px solid ${T.accent}` : `1px solid ${T.border2}`, background: filterType === f ? T.accentDim : T.card2, color: filterType === f ? T.accent : T.muted, fontSize: 11.5, fontWeight: 600, cursor: "pointer", textTransform: "capitalize" }}>{f}</button>
+              ))}
+              {allCatsForFilter.map((c) => (
+                <button key={c} className="press" onClick={() => setFilterCat(filterCat === c ? "all" : c)}
+                  style={{ flexShrink: 0, padding: "6px 12px", borderRadius: 999, border: filterCat === c ? `1px solid ${T.accent}` : `1px solid ${T.border2}`, background: filterCat === c ? T.accentDim : T.card2, color: filterCat === c ? T.accent : T.muted, fontSize: 11.5, fontWeight: 600, cursor: "pointer" }}>{c}</button>
+              ))}
+            </div>
+
+            <div style={{ fontSize: 11.5, color: T.dim, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.05em", marginBottom: 10 }}>
+              {filtered.length} {filtered.length === 1 ? "result" : "results"}
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {filtered.map((t) => (
+                <div key={t.id} style={{ background: T.card, border: `1px solid ${T.border}`, borderRadius: 14, padding: "13px 14px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+                    <div style={{ display: "flex", gap: 10 }}>
+                      <div style={{ fontSize: 18 }}>{catIcon(t.type, t.category)}</div>
+                      <div>
+                        <div style={{ fontSize: 14, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>{t.merchant}{t.recurring && <span style={{fontSize:11}}>🔁</span>}</div>
+                        <div style={{ fontSize: 11, color: T.dim }}>{new Date(t.date).toLocaleString(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: t.type === "income" ? T.accent : T.text }}>{t.type === "income" ? "+" : ""}{fmt(t.amount, settings.currency)}</div>
+                      <button className="press" onClick={() => remove(t.id)} style={{ background: "none", border: "none", color: T.dim, cursor: "pointer", padding: 2, fontSize: 14 }}>🗑</button>
+                    </div>
+                  </div>
+                  {t.lat ? (
+                    <a href={mapsUrl(t.lat, t.lng)} target="_blank" rel="noopener noreferrer"
+                      style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, fontSize: 11.5, color: T.accent, textDecoration: "none" }}>
+                      📍<span style={{ textDecoration: "underline", textUnderlineOffset: 2 }}>{t.address || `${t.lat.toFixed(5)}, ${t.lng.toFixed(5)}`}</span>
+                      {t.accuracy && <span className="mono" style={{ color: T.dim }}>±{Math.round(t.accuracy)}m</span>}
+                      <span style={{marginLeft:2}}>↗</span>
+                    </a>
+                  ) : t.type === "expense" ? (
+                    <div style={{ fontSize: 11, color: T.dim, marginTop: 8 }}>No location captured</div>
+                  ) : null}
+                  {t.note && <div style={{ fontSize: 12, color: T.dim, fontStyle: "italic", marginTop: 6 }}>"{t.note}"</div>}
+                </div>
+              ))}
+              {filtered.length === 0 && <div style={{ fontSize: 13, color: T.dim, textAlign: "center", padding: "20px 0" }}>No matching transactions.</div>}
+            </div>
+          </React.Fragment>
+        )}
+
+        {error && <div style={{ marginTop: 16, fontSize: 12, color: T.warn }}>{error}</div>}
+      </div>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<ExpenseTracker />);
+</script>
+
+<script>
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => { navigator.serviceWorker.register("service-worker.js").catch(() => {}); });
+  }
+</script>
+</body>
+</html>
